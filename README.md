@@ -1,6 +1,6 @@
 # RS7ride
 
-An experimental Android AI voice & computer-use assistant powered by **Other AI** — supporting **ChatGPT (Skydive)**, **Google Gemini (Live AI)**, **OpenRouter**, and **Custom OpenAI-Compatible APIs**. **[Download Latest APK](https://github.com/asifakhatun6543-dot/RS7/releases/latest)**
+An experimental Android AI voice & computer-use assistant powered by **Other AI** — supporting **ChatGPT (Skydive)**, **Google Gemini (Live AI)**, **OpenRouter**, and **Custom OpenAI-Compatible APIs**. **[Download Latest APK](https://github.com/asifakhatun6543-dot/RS7/releases/latest/download/RS7ride.apk)**
 
 Works on 32-bit and 64-bit ARM devices running **Android 13 or later**.
 
