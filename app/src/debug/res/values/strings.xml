@@ -1,0 +1,5 @@
+<resources>
+    <!-- Distinguish the two services when testing alongside a release install. -->
+    <string name="app_name" translatable="false">RS7ride</string>
+    <string name="controls_name" translatable="false">RS7ride Controls</string>
+</resources>

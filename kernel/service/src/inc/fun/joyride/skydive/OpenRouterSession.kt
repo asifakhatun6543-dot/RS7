@@ -1,0 +1,358 @@
+package inc.`fun`.joyride.skydive
+
+import android.content.Intent
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.util.Base64
+import android.util.Log
+import inc.`fun`.joyride.VoiceStyle
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.resume
+
+/**
+ * AgentSession implementation backed by OpenRouter or any OpenAI-compatible Chat Completions API.
+ * Supports spoken Q&A (SpeechRecognizer + expressive TextToSpeech) and Accessibility phone control.
+ */
+internal class OpenRouterSession(
+    private val owner: SkydiveForeground,
+    private val apiKey: String,
+    private val model: String,
+    private val baseUrl: String,
+    private val voiceStyle: VoiceStyle,
+    private val task: String,
+    private val permission: Intent,
+    private var size: Pair<Int, Int>,
+) : AgentSession {
+    private val main = Handler(Looper.getMainLooper())
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .build()
+    private val capturer = ScreenCapturer(owner, permission, size) {
+        main.post { owner.end(null) }
+    }
+    private val history = mutableListOf<JSONObject>()
+    private val pendingSpeech = AtomicReference<String?>(null)
+
+    @Volatile private var closed = false
+    @Volatile private var ttsReady = false
+    @Volatile private var speaking = false
+    @Volatile private var recording = false
+    private var tts: TextToSpeech? = null
+    private var recognizer: SpeechRecognizer? = null
+    private var loopJob: Job? = null
+
+    override fun start() {
+        try {
+            capturer.start()
+        } catch (e: Exception) {
+            Log.e("RS7ride", "Screen capture init failed", e)
+            main.post { owner.end("Could not start screen sharing.") }
+            return
+        }
+        if (task.isEmpty()) {
+            tts = TextToSpeech(owner) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    tts?.language = Locale.getDefault()
+                    tts?.setPitch(voiceStyle.pitch)
+                    tts?.setSpeechRate(voiceStyle.rate)
+                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) { speaking = true }
+                        override fun onDone(utteranceId: String?) {
+                            speaking = false
+                            if (!closed && recording) main.post { startListening() }
+                        }
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            speaking = false
+                            if (!closed && recording) main.post { startListening() }
+                        }
+                    })
+                    ttsReady = true
+                }
+            }
+            main.post { initRecognizer() }
+        }
+        main.post { owner.connected(task.isEmpty()) }
+        loopJob = scope.launch { runLoop() }
+    }
+
+    private fun initRecognizer() {
+        if (!SpeechRecognizer.isRecognitionAvailable(owner)) return
+        val sr = SpeechRecognizer.createSpeechRecognizer(owner)
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(error: Int) {
+                if (!closed && recording && !speaking) {
+                    main.postDelayed({ startListening() }, 600)
+                }
+            }
+            override fun onResults(results: Bundle?) {
+                val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                if (!spoken.isNullOrBlank()) {
+                    pendingSpeech.set(spoken)
+                }
+                if (!closed && recording && !speaking) {
+                    main.postDelayed({ startListening() }, 400)
+                }
+            }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        recognizer = sr
+    }
+
+    private fun startListening() {
+        if (closed || !recording || speaking) return
+        val sr = recognizer ?: return
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        }
+        runCatching { sr.startListening(intent) }
+    }
+
+    private suspend fun runLoop() {
+        delay(500)
+        while (scope.isActive && !closed) {
+            val spokenPrompt = pendingSpeech.getAndSet(null)
+            if (task.isBlank() && spokenPrompt == null) {
+                delay(250)
+                continue
+            }
+
+            val jpeg = capturer.consumeLatestJpeg() ?: capturer.peekLatestJpeg()
+            val w = capturer.width
+            val h = capturer.height
+            val epoch = owner.generation
+            if (jpeg != null && epoch >= 0) {
+                owner.frame(epoch, SystemClock.elapsedRealtime(), w, h)
+            }
+
+            val content = JSONArray().put(
+                JSONObject().put("type", "text").put("text", promptText(w, h, spokenPrompt))
+            )
+            if (jpeg != null) {
+                val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+                content.put(
+                    JSONObject().put("type", "image_url").put(
+                        "image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64")
+                    )
+                )
+            }
+
+            val messages = JSONArray().put(systemMessage(w, h))
+            history.takeLast(6).forEach { messages.put(it) }
+            messages.put(JSONObject().put("role", "user").put("content", content))
+
+            val reply = callCompletion(messages)
+            if (reply == null || closed) {
+                delay(1200)
+                continue
+            }
+
+            val choice = reply.optJSONArray("choices")?.optJSONObject(0)
+            val assistantMsg = choice?.optJSONObject("message")
+            if (assistantMsg == null) {
+                delay(1000)
+                continue
+            }
+
+            val summaryText = assistantMsg.optString("content", "")
+            if (summaryText.isNotBlank()) {
+                history.add(JSONObject().put("role", "user").put("content", spokenPrompt ?: task))
+                history.add(JSONObject().put("role", "assistant").put("content", summaryText))
+                speak(summaryText)
+            }
+
+            val toolCalls = assistantMsg.optJSONArray("tool_calls")
+            if (toolCalls != null && toolCalls.length() > 0) {
+                for (i in 0 until toolCalls.length()) {
+                    val call = toolCalls.optJSONObject(i) ?: continue
+                    val fn = call.optJSONObject("function") ?: continue
+                    val name = fn.optString("name")
+                    val args = runCatching { JSONObject(fn.optString("arguments", "{}")) }.getOrElse { JSONObject() }
+                    if (name == "finish") {
+                        main.post { owner.end(null) }
+                        return
+                    }
+                    val ok = dispatchAndAwait(name, args)
+                    history.add(
+                        JSONObject().put("role", "user")
+                            .put("content", "Action $name($args) -> ${if (ok) "ok" else "failed"}")
+                    )
+                }
+            }
+            delay(if (task.isNotBlank()) 1500 else 400)
+        }
+    }
+
+    private fun systemMessage(w: Int, h: Int): JSONObject = JSONObject()
+        .put("role", "system")
+        .put(
+            "content",
+            "You are RS7, an intelligent AI assistant on Android (${w}x${h} px). " +
+                "${voiceStyle.promptHint} " +
+                "You can answer reasoning, general knowledge, and conversation questions clearly AND control the phone screen with tools (tap, swipe, type_text, press_key, finish) when asked. " +
+                "Keep spoken answers concise and natural."
+        )
+
+    private fun promptText(w: Int, h: Int, spoken: String?): String = when {
+        !spoken.isNullOrBlank() -> "Screen ${w}x${h}. User said: \"$spoken\". Answer verbally or use tools if phone control is needed."
+        task.isNotBlank() -> "Screen ${w}x${h}. Task: $task. Decide the next action."
+        else -> "Screen ${w}x${h}. Observe the screen and assist."
+    }
+
+    private fun callCompletion(messages: JSONArray): JSONObject? {
+        val endpoint = "${baseUrl.trimEnd('/')}/chat/completions"
+        val bodyJson = JSONObject()
+            .put("model", model)
+            .put("messages", messages)
+            .put("tools", toolDefinitions())
+            .put("max_tokens", 350)
+        val req = Request.Builder()
+            .url(endpoint)
+            .addHeader("Authorization", "Bearer $apiKey")
+            .addHeader("Content-Type", "application/json")
+            .addHeader("X-Title", "RS7ride")
+            .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val err = resp.body?.string().orEmpty()
+                    Log.w("RS7ride", "API HTTP ${resp.code}: $err")
+                    if (resp.code == 401 || resp.code == 403) {
+                        main.post { owner.end("API key rejected (${resp.code})") }
+                    }
+                    return null
+                }
+                val text = resp.body?.string() ?: return null
+                JSONObject(text)
+            }
+        } catch (e: Exception) {
+            Log.w("RS7ride", "API request failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun toolDefinitions(): JSONArray = JSONArray()
+        .put(tool("tap", "Tap at screen coordinates (x, y).", mapOf("x" to "integer", "y" to "integer"), listOf("x", "y")))
+        .put(tool(
+            "swipe", "Swipe from (from_x, from_y) to (to_x, to_y).",
+            mapOf("from_x" to "integer", "from_y" to "integer", "to_x" to "integer", "to_y" to "integer"),
+            listOf("from_x", "from_y", "to_x", "to_y")
+        ))
+        .put(tool("type_text", "Type text into the focused field.", mapOf("text" to "string"), listOf("text")))
+        .put(tool("press_key", "Press 'back' or 'spotlight'.", mapOf("key" to "string"), listOf("key")))
+        .put(tool("finish", "Call when the task is complete.", emptyMap(), emptyList()))
+
+    private fun tool(name: String, desc: String, props: Map<String, String>, required: List<String>): JSONObject {
+        val properties = JSONObject()
+        props.forEach { (k, t) -> properties.put(k, JSONObject().put("type", t)) }
+        return JSONObject()
+            .put("type", "function")
+            .put(
+                "function", JSONObject()
+                    .put("name", name)
+                    .put("description", desc)
+                    .put(
+                        "parameters", JSONObject()
+                            .put("type", "object")
+                            .put("properties", properties)
+                            .put("required", JSONArray(required))
+                    )
+            )
+    }
+
+    private suspend fun dispatchAndAwait(name: String, args: JSONObject): Boolean =
+        suspendCancellableCoroutine { cont ->
+            main.post {
+                if (closed) {
+                    if (cont.isActive) cont.resume(false)
+                    return@post
+                }
+                val method = when (name) {
+                    "tap" -> "click"
+                    "swipe" -> "drag"
+                    else -> name
+                }
+                val params = JSONObject(args.toString()).put("input_window", owner.generation)
+                owner.dispatch(method, params) { ok ->
+                    if (cont.isActive) cont.resume(ok)
+                }
+            }
+        }
+
+    private fun speak(text: String) {
+        if (!ttsReady || closed) return
+        main.post {
+            runCatching { recognizer?.stopListening() }
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "rs7ride-tts")
+        }
+    }
+
+    override fun setRecording(enabled: Boolean, applied: () -> Unit) {
+        recording = enabled
+        main.post {
+            if (enabled) startListening() else runCatching { recognizer?.stopListening() }
+        }
+        applied()
+    }
+
+    override fun resize(next: Pair<Int, Int>) {
+        size = next
+        capturer.resize(next)
+    }
+
+    override fun interrupt() {
+        speaking = false
+        main.post { tts?.stop() }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        recording = false
+        loopJob?.cancel()
+        capturer.close()
+        main.post {
+            runCatching { recognizer?.destroy() }
+            recognizer = null
+        }
+        runCatching { tts?.stop() }
+        runCatching { tts?.shutdown() }
+        tts = null
+        scope.cancel()
+        client.dispatcher.executorService.shutdown()
+    }
+}
