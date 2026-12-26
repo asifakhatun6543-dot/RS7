@@ -122,7 +122,9 @@ internal class GeminiLiveSession(
                             "text",
                             "You are RS7, an intelligent AI assistant on Android (${capturer.width}x${capturer.height} px). " +
                                 "${voiceStyle.promptHint} " +
-                                "You can both answer any reasoning, knowledge, or conversation questions verbally AND control the phone screen using tools (tap, swipe, type_text, press_key). " +
+                                "You can both answer any reasoning, knowledge, or conversation questions verbally AND control the phone. " +
+                                "To open any installed app (e.g. YouTube, WhatsApp, Chrome, Settings), ALWAYS call open_app(app_name). " +
+                                "For on-screen UI actions, use tap(x, y), swipe, type_text, and press_key(back/home/spotlight). " +
                                 if (voice) "Keep spoken replies natural, clear, and helpful." else "Complete the user task: $task"
                         )
                     )
@@ -133,6 +135,7 @@ internal class GeminiLiveSession(
     }
 
     private fun toolDeclarations(): JSONArray = JSONArray()
+        .put(fn("open_app", "Open an installed Android app by name (e.g. YouTube, WhatsApp, Chrome).", mapOf("app_name" to "STRING"), listOf("app_name")))
         .put(fn("tap", "Tap at screen coordinates (x, y).", mapOf("x" to "INTEGER", "y" to "INTEGER"), listOf("x", "y")))
         .put(fn(
             "swipe", "Swipe from (from_x, from_y) to (to_x, to_y).",
@@ -140,7 +143,7 @@ internal class GeminiLiveSession(
             listOf("from_x", "from_y", "to_x", "to_y")
         ))
         .put(fn("type_text", "Type text into the focused input field.", mapOf("text" to "STRING"), listOf("text")))
-        .put(fn("press_key", "Press a system key such as 'back' or 'spotlight'.", mapOf("key" to "STRING"), listOf("key")))
+        .put(fn("press_key", "Press a system key: 'back', 'home', or 'spotlight'.", mapOf("key" to "STRING"), listOf("key")))
 
     private fun fn(name: String, desc: String, props: Map<String, String>, required: List<String>): JSONObject {
         val properties = JSONObject()
@@ -191,6 +194,7 @@ internal class GeminiLiveSession(
     private fun dispatchTool(callId: String, name: String, args: JSONObject) {
         main.post {
             if (closed) return@post
+            owner.observe()
             val method = when (name) {
                 "tap" -> "click"
                 "swipe" -> "drag"
@@ -220,18 +224,19 @@ internal class GeminiLiveSession(
                 if (jpeg != null) {
                     val w = capturer.width
                     val h = capturer.height
-                    val epoch = owner.generation
-                    if (epoch >= 0 && owner.frame(epoch, SystemClock.elapsedRealtime(), w, h)) {
-                        val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
-                        val msg = JSONObject().put(
-                            "realtimeInput", JSONObject().put(
-                                "mediaChunks", JSONArray().put(
-                                    JSONObject().put("mimeType", "image/jpeg").put("data", b64)
-                                )
+                    main.post {
+                        val epoch = owner.generation
+                        if (epoch >= 0) owner.frame(epoch, SystemClock.elapsedRealtime(), w, h)
+                    }
+                    val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+                    val msg = JSONObject().put(
+                        "realtimeInput", JSONObject().put(
+                            "mediaChunks", JSONArray().put(
+                                JSONObject().put("mimeType", "image/jpeg").put("data", b64)
                             )
                         )
-                        ws?.send(msg.toString())
-                    }
+                    )
+                    ws?.send(msg.toString())
                 }
                 delay(1000)
             }

@@ -222,7 +222,9 @@ internal class OpenRouterSession(
             "content",
             "You are RS7, an intelligent AI assistant on Android (${w}x${h} px). " +
                 "${voiceStyle.promptHint} " +
-                "You can answer reasoning, general knowledge, and conversation questions clearly AND control the phone screen with tools (tap, swipe, type_text, press_key, finish) when asked. " +
+                "You can answer reasoning, general knowledge, and conversation questions clearly AND control the phone. " +
+                "To open any installed app (e.g. YouTube, WhatsApp, Chrome, Settings), ALWAYS call open_app(app_name). " +
+                "For on-screen UI actions, use tap, swipe, type_text, press_key, or finish. " +
                 "Keep spoken answers concise and natural."
         )
 
@@ -266,6 +268,7 @@ internal class OpenRouterSession(
     }
 
     private fun toolDefinitions(): JSONArray = JSONArray()
+        .put(tool("open_app", "Open an installed Android app by name (e.g. YouTube, WhatsApp, Chrome).", mapOf("app_name" to "string"), listOf("app_name")))
         .put(tool("tap", "Tap at screen coordinates (x, y).", mapOf("x" to "integer", "y" to "integer"), listOf("x", "y")))
         .put(tool(
             "swipe", "Swipe from (from_x, from_y) to (to_x, to_y).",
@@ -273,7 +276,7 @@ internal class OpenRouterSession(
             listOf("from_x", "from_y", "to_x", "to_y")
         ))
         .put(tool("type_text", "Type text into the focused field.", mapOf("text" to "string"), listOf("text")))
-        .put(tool("press_key", "Press 'back' or 'spotlight'.", mapOf("key" to "string"), listOf("key")))
+        .put(tool("press_key", "Press 'back', 'home', or 'spotlight'.", mapOf("key" to "string"), listOf("key")))
         .put(tool("finish", "Call when the task is complete.", emptyMap(), emptyList()))
 
     private fun tool(name: String, desc: String, props: Map<String, String>, required: List<String>): JSONObject {
@@ -301,6 +304,7 @@ internal class OpenRouterSession(
                     if (cont.isActive) cont.resume(false)
                     return@post
                 }
+                owner.observe()
                 val method = when (name) {
                     "tap" -> "click"
                     "swipe" -> "drag"

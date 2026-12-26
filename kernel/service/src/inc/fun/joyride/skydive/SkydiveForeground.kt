@@ -188,6 +188,10 @@ class SkydiveForeground : android.app.Service() {
 
     fun dispatch(method: String, p: JSONObject, done: (Boolean) -> Unit) {
         if (active !== this) return done(false)
+        if (method == "open_app") {
+            controls?.dismissGreeting()
+            return done(launchAppByName(p.optString("app_name")))
+        }
         if (method == "drag" && p.optString("phase") == "cancel") {
             gesture?.cancel(p.optLong("gesture_id", -1))
             return done(true)
@@ -205,6 +209,8 @@ class SkydiveForeground : android.app.Service() {
                 "press_key" -> done(when (p.getString("key").lowercase()) {
                     "back","esc","escape","browser_back","browserback","alt+left" ->
                         ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+                    "home" ->
+                        ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME)
                     "spotlight" -> {
                         val home = packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)
                         val pkg = home?.activityInfo?.packageName ?: return done(false)
@@ -216,6 +222,23 @@ class SkydiveForeground : android.app.Service() {
                 else -> gesture!!.apply(method, p, w, h, done)
             }
         } catch (_: Exception) { done(false) }
+    }
+
+    private fun launchAppByName(name: String): Boolean {
+        val query = name.trim().lowercase()
+        if (query.isEmpty()) return false
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = packageManager.queryIntentActivities(launcherIntent, 0)
+        val match = apps.firstOrNull {
+            it.loadLabel(packageManager).toString().trim().lowercase() == query
+        } ?: apps.firstOrNull {
+            val label = it.loadLabel(packageManager).toString().lowercase()
+            val pkg = it.activityInfo.packageName.lowercase()
+            label.contains(query) || pkg.contains(query)
+        } ?: return false
+        val launch = packageManager.getLaunchIntentForPackage(match.activityInfo.packageName) ?: return false
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching { ax.startActivity(launch); true }.getOrDefault(false)
     }
 
     fun end(reason: String? = null, timedOut: Boolean = false, accessDenied: Boolean = false) {
