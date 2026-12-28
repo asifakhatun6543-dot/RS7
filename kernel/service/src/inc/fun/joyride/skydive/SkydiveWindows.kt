@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.InputMethod
 import android.app.KeyguardManager
 import android.content.Intent
+import android.graphics.Rect
 import android.os.PowerManager
 import android.text.InputType
 import android.view.View
@@ -12,6 +13,7 @@ import android.view.accessibility.*
 import android.view.inputmethod.EditorInfo
 import inc.`fun`.joyride.MainActivity
 import inc.`fun`.joyride.StartWidget
+import kotlin.math.roundToInt
 
 class SkydiveWindows : AccessibilityService() {
     companion object {
@@ -107,6 +109,148 @@ class SkydiveWindows : AccessibilityService() {
         if (field != null && (field.isPassword || SkydiveEditor.sensitive(field.inputType))) return null
         return Target(focused.id, pkg, all.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }?.id,
             field?.takeIf { it.isEditable }, input)
+    }
+
+    private fun focusedRoot(): Pair<String, AccessibilityNodeInfo>? {
+        if (instance !== this || getSystemService(KeyguardManager::class.java)!!.isKeyguardLocked ||
+            !getSystemService(PowerManager::class.java)!!.isInteractive) return null
+        val focused = windows.firstOrNull { it.isFocused } ?: return null
+        if (focused.displayId != 0) return null
+        val root = focused.root ?: return null
+        val pkg = root.packageName?.toString() ?: return null
+        if (pkg == packageName || !navigationAllowed(focused.type, pkg, root)) return null
+        return pkg to root
+    }
+
+    fun uiSnapshot(captureWidth: Int, captureHeight: Int): String {
+        if (captureWidth <= 0 || captureHeight <= 0) return ""
+        val screen = getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds ?: return ""
+        if (screen.width() <= 0 || screen.height() <= 0) return ""
+        val (pkg, root) = focusedRoot() ?: return ""
+        val lines = ArrayList<String>(48)
+        val pending = ArrayDeque<AccessibilityNodeInfo>()
+        pending.add(root)
+        var visited = 0
+        val rect = Rect()
+        while (pending.isNotEmpty() && visited < 250 && lines.size < 50) {
+            val node = pending.removeFirst()
+            visited++
+            if (!node.isVisibleToUser) continue
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let(pending::addLast)
+            }
+            val editable = node.isEditable
+            val clickable = node.isClickable || node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+            val scrollable = node.isScrollable || node.actionList.any {
+                it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD ||
+                    it.id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            }
+            val label = node.nodeLabel()
+            if (!editable && !clickable && !scrollable && (label.isNullOrEmpty() || node.childCount > 0)) continue
+            node.getBoundsInScreen(rect)
+            val (cx, cy) = scaledCenter(rect, screen, captureWidth, captureHeight) ?: continue
+            val flags = buildString {
+                if (editable) append('E')
+                if (clickable) append('C')
+                if (scrollable) append('S')
+                if (node.isFocused) append('F')
+                if (isEmpty()) append('T')
+            }
+            val desc = label ?: node.viewIdResourceName?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                ?: node.className?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() }
+            if (desc != null) lines.add("[$flags] \"$desc\" @($cx,$cy)")
+            else if (editable || scrollable) lines.add("[$flags] @($cx,$cy)")
+        }
+        if (lines.isEmpty()) return "app=$pkg (${captureWidth}x$captureHeight)"
+        return "app=$pkg (${captureWidth}x$captureHeight)\n" + lines.joinToString("\n")
+    }
+
+    internal fun findEditableNode(): AccessibilityNodeInfo? {
+        val focused = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && focused.isVisibleToUser && focused.isEnabled && focused.isEditable &&
+            !focused.isPassword && !SkydiveEditor.sensitive(focused.inputType)) {
+            return focused
+        }
+        val (_, root) = focusedRoot() ?: return null
+        val pending = ArrayDeque<AccessibilityNodeInfo>()
+        pending.add(root)
+        var visited = 0
+        while (pending.isNotEmpty() && visited < 250) {
+            val node = pending.removeFirst()
+            visited++
+            if (!node.isVisibleToUser) continue
+            if (node.isEnabled && node.isEditable && !node.isPassword && !SkydiveEditor.sensitive(node.inputType)) {
+                return node
+            }
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let(pending::addLast)
+            }
+        }
+        return null
+    }
+
+    internal fun findNodeByText(query: String): AccessibilityNodeInfo? {
+        val q = query.trim()
+        if (q.isEmpty()) return null
+        val (_, root) = focusedRoot() ?: return null
+        val pending = ArrayDeque<AccessibilityNodeInfo>()
+        pending.add(root)
+        var visited = 0
+        var exactInteractive: AccessibilityNodeInfo? = null
+        var exactAny: AccessibilityNodeInfo? = null
+        var partialInteractive: AccessibilityNodeInfo? = null
+        var partialAny: AccessibilityNodeInfo? = null
+        while (pending.isNotEmpty() && visited < 250) {
+            val node = pending.removeFirst()
+            visited++
+            if (!node.isVisibleToUser) continue
+            for (i in 0 until node.childCount) {
+                node.getChild(i)?.let(pending::addLast)
+            }
+            val label = node.nodeLabel() ?: continue
+            val interactive = node.isClickable || node.isEditable ||
+                node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK }
+            if (label.equals(q, ignoreCase = true)) {
+                if (interactive) { exactInteractive = node; break }
+                if (exactAny == null) exactAny = node
+            } else if (label.contains(q, ignoreCase = true)) {
+                if (interactive && partialInteractive == null) partialInteractive = node
+                if (partialAny == null) partialAny = node
+            }
+        }
+        return exactInteractive ?: exactAny ?: partialInteractive ?: partialAny
+    }
+
+    internal fun nodeCenter(
+        node: AccessibilityNodeInfo,
+        captureWidth: Int,
+        captureHeight: Int,
+        screen: Rect
+    ): Pair<Int, Int>? {
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        return scaledCenter(rect, screen, captureWidth, captureHeight)
+    }
+
+    private fun scaledCenter(
+        rect: Rect,
+        screen: Rect,
+        captureWidth: Int,
+        captureHeight: Int
+    ): Pair<Int, Int>? {
+        if (captureWidth <= 0 || captureHeight <= 0 || screen.width() <= 0 || screen.height() <= 0) return null
+        if (!rect.intersect(screen) || rect.width() <= 0 || rect.height() <= 0) return null
+        val cx = (((rect.centerX() - screen.left) * captureWidth) / screen.width().toFloat())
+            .roundToInt().coerceIn(0, captureWidth - 1)
+        val cy = (((rect.centerY() - screen.top) * captureHeight) / screen.height().toFloat())
+            .roundToInt().coerceIn(0, captureHeight - 1)
+        return cx to cy
+    }
+
+    private fun AccessibilityNodeInfo.nodeLabel(): String? {
+        val raw = listOf(text, contentDescription, hintText)
+            .firstOrNull { !it.isNullOrBlank() }?.toString() ?: return null
+        return raw.replace('\n', ' ').replace('\r', ' ').trim().take(48).takeIf { it.isNotEmpty() }
     }
 }
 

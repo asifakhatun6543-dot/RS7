@@ -186,6 +186,9 @@ class SkydiveForeground : android.app.Service() {
         return true
     }
 
+    fun uiSnapshot(width: Int, height: Int): String =
+        if (active === this && ::ax.isInitialized) runCatching { ax.uiSnapshot(width, height) }.getOrDefault("") else ""
+
     fun dispatch(method: String, p: JSONObject, done: (Boolean) -> Unit) {
         if (active !== this) return done(false)
         if (method == "open_app") {
@@ -206,6 +209,29 @@ class SkydiveForeground : android.app.Service() {
                 "skydive_label" -> done(controls?.announce(p.getString("text")) == true)
                 "skydive_ink" -> done(controls?.draw(p, w, h) == true)
                 "type_text" -> done(SkydiveEditor.apply(ax, window, p, p.getString("text")))
+                "click_text" -> {
+                    val node = ax.findNodeByText(p.optString("text")) ?: return done(false)
+                    val center = ax.nodeCenter(node, w, h, screen)
+                    if (center != null) {
+                        gesture!!.apply("click", JSONObject().put("x", center.first).put("y", center.second), w, h, done)
+                    } else {
+                        done(node.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+                    }
+                }
+                "scroll" -> {
+                    val swipe = when (p.optString("direction").lowercase()) {
+                        "down" -> JSONObject().put("from_x", w / 2).put("from_y", (h * 0.72).toInt())
+                            .put("to_x", w / 2).put("to_y", (h * 0.28).toInt())
+                        "up" -> JSONObject().put("from_x", w / 2).put("from_y", (h * 0.28).toInt())
+                            .put("to_x", w / 2).put("to_y", (h * 0.72).toInt())
+                        "right" -> JSONObject().put("from_x", (w * 0.75).toInt()).put("from_y", h / 2)
+                            .put("to_x", (w * 0.25).toInt()).put("to_y", h / 2)
+                        "left" -> JSONObject().put("from_x", (w * 0.25).toInt()).put("from_y", h / 2)
+                            .put("to_x", (w * 0.75).toInt()).put("to_y", h / 2)
+                        else -> return done(false)
+                    }
+                    gesture!!.apply("drag", swipe, w, h, done)
+                }
                 "press_key" -> done(when (p.getString("key").lowercase()) {
                     "back","esc","escape","browser_back","browserback","alt+left" ->
                         ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)

@@ -166,60 +166,74 @@ internal class OpenRouterSession(
                 continue
             }
 
-            val jpeg = capturer.consumeLatestJpeg() ?: capturer.peekLatestJpeg()
-            val w = capturer.width
-            val h = capturer.height
-            val epoch = owner.generation
-            if (jpeg != null && epoch >= 0) {
-                owner.frame(epoch, SystemClock.elapsedRealtime(), w, h)
-            }
+            val goal = spokenPrompt ?: task
+            val maxSteps = if (task.isNotBlank()) 1 else 8
+            for (step in 0 until maxSteps) {
+                if (!scope.isActive || closed) break
+                val jpeg = capturer.consumeLatestJpeg() ?: capturer.peekLatestJpeg()
+                val w = capturer.width
+                val h = capturer.height
+                val epoch = owner.generation
+                if (jpeg != null && epoch >= 0) {
+                    owner.frame(epoch, SystemClock.elapsedRealtime(), w, h)
+                }
+                val ui = fetchUiSnapshot(w, h)
 
-            val content = JSONArray().put(
-                JSONObject().put("type", "text").put("text", promptText(w, h, spokenPrompt))
-            )
-            if (jpeg != null) {
-                val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
-                content.put(
-                    JSONObject().put("type", "image_url").put(
-                        "image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64")
-                    )
+                val content = JSONArray().put(
+                    JSONObject().put("type", "text").put("text", promptText(w, h, spokenPrompt, step, ui))
                 )
-            }
+                if (jpeg != null) {
+                    val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+                    content.put(
+                        JSONObject().put("type", "image_url").put(
+                            "image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64")
+                        )
+                    )
+                }
 
-            val messages = JSONArray().put(systemMessage(w, h))
-            history.takeLast(6).forEach { messages.put(it) }
-            messages.put(JSONObject().put("role", "user").put("content", content))
+                val messages = JSONArray().put(systemMessage(w, h))
+                history.takeLast(8).forEach { messages.put(it) }
+                messages.put(JSONObject().put("role", "user").put("content", content))
 
-            val reply = callCompletion(messages)
-            if (reply == null || closed) {
-                delay(1200)
-                continue
-            }
+                val reply = callCompletion(messages)
+                if (reply == null || closed) {
+                    delay(1200)
+                    break
+                }
 
-            val choice = reply.optJSONArray("choices")?.optJSONObject(0)
-            val assistantMsg = choice?.optJSONObject("message")
-            if (assistantMsg == null) {
-                delay(1000)
-                continue
-            }
+                val choice = reply.optJSONArray("choices")?.optJSONObject(0)
+                val assistantMsg = choice?.optJSONObject("message")
+                if (assistantMsg == null) {
+                    delay(1000)
+                    break
+                }
 
-            val summaryText = if (assistantMsg.isNull("content")) "" else assistantMsg.optString("content", "")
-            if (summaryText.isNotBlank()) {
-                history.add(JSONObject().put("role", "user").put("content", spokenPrompt ?: task))
-                history.add(JSONObject().put("role", "assistant").put("content", summaryText))
-                speak(summaryText)
-            }
+                val summaryText = if (assistantMsg.isNull("content")) "" else assistantMsg.optString("content", "")
+                val toolCalls = assistantMsg.optJSONArray("tool_calls")
+                val hasTools = toolCalls != null && toolCalls.length() > 0
 
-            val toolCalls = assistantMsg.optJSONArray("tool_calls")
-            if (toolCalls != null && toolCalls.length() > 0) {
-                for (i in 0 until toolCalls.length()) {
+                if (summaryText.isNotBlank()) {
+                    if (step == 0) history.add(JSONObject().put("role", "user").put("content", goal))
+                    history.add(JSONObject().put("role", "assistant").put("content", summaryText))
+                    if (!hasTools) speak(summaryText)
+                }
+
+                if (!hasTools) break
+
+                for (i in 0 until toolCalls!!.length()) {
                     val call = toolCalls.optJSONObject(i) ?: continue
                     val fn = call.optJSONObject("function") ?: continue
                     val name = fn.optString("name")
                     val args = runCatching { JSONObject(fn.optString("arguments", "{}")) }.getOrElse { JSONObject() }
                     if (name == "finish") {
+                        if (summaryText.isNotBlank()) speak(summaryText)
                         main.post { owner.end(null) }
                         return
+                    }
+                    if (name == "inspect_ui") {
+                        val uiNow = fetchUiSnapshot(w, h)
+                        history.add(JSONObject().put("role", "user").put("content", "Action inspect_ui() ->\n$uiNow"))
+                        continue
                     }
                     val ok = dispatchAndAwait(name, args)
                     history.add(
@@ -227,10 +241,21 @@ internal class OpenRouterSession(
                             .put("content", "Action $name($args) -> ${if (ok) "ok" else "failed"}")
                     )
                 }
+
+                if (pendingSpeech.get() != null) break
+                delay(500)
             }
-            delay(if (task.isNotBlank()) 1500 else 400)
+            delay(if (task.isNotBlank()) 1200 else 300)
         }
     }
+
+    private suspend fun fetchUiSnapshot(w: Int, h: Int): String =
+        suspendCancellableCoroutine { cont ->
+            main.post {
+                val ui = if (closed) "" else owner.uiSnapshot(w, h)
+                if (cont.isActive) cont.resume(ui)
+            }
+        }
 
     private fun systemMessage(w: Int, h: Int): JSONObject = JSONObject()
         .put("role", "system")
@@ -240,14 +265,22 @@ internal class OpenRouterSession(
                 "${voiceStyle.promptHint} " +
                 "You can answer reasoning, general knowledge, and conversation questions clearly AND control the phone. " +
                 "To open any installed app (e.g. YouTube, WhatsApp, Chrome, Settings), ALWAYS call open_app(app_name). " +
-                "For on-screen UI actions, use tap, swipe, type_text, press_key, or finish. " +
-                "Keep spoken answers concise and natural."
+                "Always check the UI element list and screenshot before acting. " +
+                "Prefer click_text(text) for labeled buttons/icons, scroll(direction) to scroll, and type_text(text, submit=true) to search/submit. " +
+                "Use tap(x, y), swipe, press_key(back/home/enter/spotlight), inspect_ui, or finish as needed. " +
+                "Verify the updated screen after each action and keep spoken answers concise and natural."
         )
 
-    private fun promptText(w: Int, h: Int, spoken: String?): String = when {
-        !spoken.isNullOrBlank() -> "Screen ${w}x${h}. User said: \"$spoken\". Answer verbally or use tools if phone control is needed."
-        task.isNotBlank() -> "Screen ${w}x${h}. Task: $task. Decide the next action."
-        else -> "Screen ${w}x${h}. Observe the screen and assist."
+    private fun promptText(w: Int, h: Int, spoken: String?, step: Int, ui: String): String {
+        val uiBlock = if (ui.isNotBlank()) "\nUI elements:\n$ui" else ""
+        return when {
+            !spoken.isNullOrBlank() && step == 0 ->
+                "Screen ${w}x${h}. User said: \"$spoken\". Answer verbally or use tools if phone control is needed.$uiBlock"
+            !spoken.isNullOrBlank() ->
+                "Screen ${w}x${h}. Continue fulfilling: \"$spoken\". Verify the updated screen and either take the next tool action or give the final spoken reply.$uiBlock"
+            task.isNotBlank() -> "Screen ${w}x${h}. Task: $task. Decide the next action.$uiBlock"
+            else -> "Screen ${w}x${h}. Observe the screen and assist.$uiBlock"
+        }
     }
 
     private fun callCompletion(messages: JSONArray): JSONObject? {
@@ -293,14 +326,20 @@ internal class OpenRouterSession(
 
     private fun toolDefinitions(): JSONArray = JSONArray()
         .put(tool("open_app", "Open an installed Android app by name (e.g. YouTube, WhatsApp, Chrome).", mapOf("app_name" to "string"), listOf("app_name")))
+        .put(tool("inspect_ui", "Inspect visible UI elements (buttons, inputs, labels) and their (x, y) coordinates.", emptyMap(), emptyList()))
+        .put(tool("click_text", "Tap a visible UI element matching the given text or label.", mapOf("text" to "string"), listOf("text")))
         .put(tool("tap", "Tap at screen coordinates (x, y).", mapOf("x" to "integer", "y" to "integer"), listOf("x", "y")))
+        .put(tool("scroll", "Scroll the screen: 'up', 'down', 'left', or 'right'.", mapOf("direction" to "string"), listOf("direction")))
         .put(tool(
             "swipe", "Swipe from (from_x, from_y) to (to_x, to_y).",
             mapOf("from_x" to "integer", "from_y" to "integer", "to_x" to "integer", "to_y" to "integer"),
             listOf("from_x", "from_y", "to_x", "to_y")
         ))
-        .put(tool("type_text", "Type text into the focused field.", mapOf("text" to "string"), listOf("text")))
-        .put(tool("press_key", "Press 'back', 'home', or 'spotlight'.", mapOf("key" to "string"), listOf("key")))
+        .put(tool(
+            "type_text", "Type text into the focused or visible input field. Set submit=true to press Enter/Search.",
+            mapOf("text" to "string", "submit" to "boolean"), listOf("text")
+        ))
+        .put(tool("press_key", "Press 'back', 'home', 'enter', or 'spotlight'.", mapOf("key" to "string"), listOf("key")))
         .put(tool("finish", "Call when the task is complete.", emptyMap(), emptyList()))
 
     private fun tool(name: String, desc: String, props: Map<String, String>, required: List<String>): JSONObject {

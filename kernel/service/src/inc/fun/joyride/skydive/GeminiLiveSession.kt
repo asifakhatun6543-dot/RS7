@@ -20,6 +20,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -124,7 +126,9 @@ internal class GeminiLiveSession(
                                 "${voiceStyle.promptHint} " +
                                 "You can both answer any reasoning, knowledge, or conversation questions verbally AND control the phone. " +
                                 "To open any installed app (e.g. YouTube, WhatsApp, Chrome, Settings), ALWAYS call open_app(app_name). " +
-                                "For on-screen UI actions, use tap(x, y), swipe, type_text, and press_key(back/home/spotlight). " +
+                                "Before tapping, typing, or scrolling, check the screen and UI elements (call inspect_ui if needed). " +
+                                "Prefer click_text(text) for labeled buttons/icons, scroll(direction) for scrolling, and type_text(text, submit=true) for search/submit. " +
+                                "After each action, verify the updated screen and UI elements before taking the next step. " +
                                 if (voice) "Keep spoken replies natural, clear, and helpful." else "Complete the user task: $task"
                         )
                     )
@@ -136,14 +140,20 @@ internal class GeminiLiveSession(
 
     private fun toolDeclarations(): JSONArray = JSONArray()
         .put(fn("open_app", "Open an installed Android app by name (e.g. YouTube, WhatsApp, Chrome).", mapOf("app_name" to "STRING"), listOf("app_name")))
+        .put(fn("inspect_ui", "Inspect visible UI elements (buttons, inputs, labels) and their (x, y) coordinates.", emptyMap(), emptyList()))
+        .put(fn("click_text", "Tap a visible UI element matching the given text or label.", mapOf("text" to "STRING"), listOf("text")))
         .put(fn("tap", "Tap at screen coordinates (x, y).", mapOf("x" to "INTEGER", "y" to "INTEGER"), listOf("x", "y")))
+        .put(fn("scroll", "Scroll the screen: 'up', 'down', 'left', or 'right'.", mapOf("direction" to "STRING"), listOf("direction")))
         .put(fn(
             "swipe", "Swipe from (from_x, from_y) to (to_x, to_y).",
             mapOf("from_x" to "INTEGER", "from_y" to "INTEGER", "to_x" to "INTEGER", "to_y" to "INTEGER"),
             listOf("from_x", "from_y", "to_x", "to_y")
         ))
-        .put(fn("type_text", "Type text into the focused input field.", mapOf("text" to "STRING"), listOf("text")))
-        .put(fn("press_key", "Press a system key: 'back', 'home', or 'spotlight'.", mapOf("key" to "STRING"), listOf("key")))
+        .put(fn(
+            "type_text", "Type text into the focused or visible input field. Set submit=true to press Enter/Search.",
+            mapOf("text" to "STRING", "submit" to "BOOLEAN"), listOf("text")
+        ))
+        .put(fn("press_key", "Press a system key: 'back', 'home', 'enter', or 'spotlight'.", mapOf("key" to "STRING"), listOf("key")))
 
     private fun fn(name: String, desc: String, props: Map<String, String>, required: List<String>): JSONObject {
         val properties = JSONObject()
@@ -209,26 +219,74 @@ internal class GeminiLiveSession(
         main.post {
             if (closed) return@post
             owner.observe()
+            val epoch = owner.generation
+            if (epoch >= 0) {
+                owner.frame(epoch, SystemClock.elapsedRealtime(), capturer.width, capturer.height)
+            }
+            if (name == "inspect_ui") {
+                val ui = owner.uiSnapshot(capturer.width, capturer.height)
+                sendToolResponse(callId, name, true, ui)
+                return@post
+            }
             val method = when (name) {
                 "tap" -> "click"
                 "swipe" -> "drag"
                 else -> name
             }
-            val params = JSONObject(args.toString()).put("input_window", owner.generation)
+            val params = JSONObject(args.toString()).put("input_window", epoch)
             owner.dispatch(method, params) { ok ->
-                val response = JSONObject().put(
-                    "toolResponse", JSONObject().put(
-                        "functionResponses", JSONArray().put(
-                            JSONObject()
-                                .put("id", callId)
-                                .put("name", name)
-                                .put("response", JSONObject().put("ok", ok))
-                        )
-                    )
-                )
-                ws?.send(response.toString())
+                scope.launch {
+                    delay(350)
+                    if (closed) return@launch
+                    val jpeg = capturer.consumeLatestJpeg() ?: capturer.peekLatestJpeg()
+                    if (jpeg != null) sendFrame(jpeg, capturer.width, capturer.height)
+                    val ui = fetchUiSnapshot(capturer.width, capturer.height)
+                    sendToolResponse(callId, name, ok, ui)
+                }
             }
         }
+    }
+
+    private fun sendToolResponse(callId: String, name: String, ok: Boolean, ui: String) {
+        val result = JSONObject()
+            .put("ok", ok)
+            .put("screen", "${capturer.width}x${capturer.height}")
+            .put("ui", ui)
+        val response = JSONObject().put(
+            "toolResponse", JSONObject().put(
+                "functionResponses", JSONArray().put(
+                    JSONObject()
+                        .put("id", callId)
+                        .put("name", name)
+                        .put("response", result)
+                )
+            )
+        )
+        ws?.send(response.toString())
+    }
+
+    private suspend fun fetchUiSnapshot(w: Int, h: Int): String =
+        suspendCancellableCoroutine { cont ->
+            main.post {
+                val ui = if (closed) "" else owner.uiSnapshot(w, h)
+                if (cont.isActive) cont.resume(ui)
+            }
+        }
+
+    private fun sendFrame(jpeg: ByteArray, w: Int, h: Int) {
+        main.post {
+            val epoch = owner.generation
+            if (epoch >= 0) owner.frame(epoch, SystemClock.elapsedRealtime(), w, h)
+        }
+        val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
+        val msg = JSONObject().put(
+            "realtimeInput", JSONObject().put(
+                "mediaChunks", JSONArray().put(
+                    JSONObject().put("mimeType", "image/jpeg").put("data", b64)
+                )
+            )
+        )
+        ws?.send(msg.toString())
     }
 
     private fun startLoops() {
@@ -236,21 +294,7 @@ internal class GeminiLiveSession(
             while (isActive && !closed && ready) {
                 val jpeg = capturer.consumeLatestJpeg()
                 if (jpeg != null) {
-                    val w = capturer.width
-                    val h = capturer.height
-                    main.post {
-                        val epoch = owner.generation
-                        if (epoch >= 0) owner.frame(epoch, SystemClock.elapsedRealtime(), w, h)
-                    }
-                    val b64 = Base64.encodeToString(jpeg, Base64.NO_WRAP)
-                    val msg = JSONObject().put(
-                        "realtimeInput", JSONObject().put(
-                            "mediaChunks", JSONArray().put(
-                                JSONObject().put("mimeType", "image/jpeg").put("data", b64)
-                            )
-                        )
-                    )
-                    ws?.send(msg.toString())
+                    sendFrame(jpeg, capturer.width, capturer.height)
                 }
                 delay(1000)
             }

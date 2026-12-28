@@ -38,17 +38,33 @@ internal object SkydiveEditor {
             if (params.optBoolean("require_selection")) return false
             val ime = ax.inputMethod ?: return false
             val connection = ime.currentInputConnection ?: return false
-            if (text != null) connection.commitText(text, 1, null)
-            else {
+            if (text != null) {
+                connection.commitText(text, 1, null)
+                if (params.optBoolean("submit", false)) {
+                    val info = ime.currentInputEditorInfo
+                    submitEditor(null, connection, info)
+                }
+            } else {
                 val info = ime.currentInputEditorInfo ?: return false
                 val action = navigation(params.getString("key"), info.imeOptions) ?: return false
                 connection.performEditorAction(action)
             }
             return true
         }
-        val node = ax.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-        if (!node.refresh() || node.windowId != target.id || !node.isEnabled || !node.isFocused ||
-            !node.isEditable || node.isPassword || sensitive(node.inputType)) return false
+        val allowFallback = text != null ||
+            params.optString("key").lowercase() in listOf("enter", "return")
+        var node = ax.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (node == null || !node.refresh() || node.windowId != target.id || !node.isEnabled ||
+            !node.isFocused || !node.isEditable) {
+            if (!allowFallback || params.optBoolean("require_selection")) return false
+            val fallback = ax.findEditableNode() ?: return false
+            if (fallback.windowId != target.id || !fallback.isEnabled || !fallback.isEditable) return false
+            fallback.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            fallback.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            fallback.refresh()
+            node = fallback
+        }
+        if (node.isPassword || sensitive(node.inputType)) return false
         val ime = ax.inputMethod
         val info = ime?.currentInputEditorInfo
         if (info != null && (info.packageName != node.packageName?.toString() || sensitive(info.inputType))) return false
@@ -62,22 +78,27 @@ internal object SkydiveEditor {
             } else if (existing.isEmpty() || start != 0 || end != existing.length) return false
         }
         if (text != null) {
-            if (connection != null) {
+            val committed = if (connection != null && node.isFocused) {
                 connection.commitText(text, 1, null)
-                return true
+                true
+            } else {
+                // Editors without an IME can still implement ACTION_SET_TEXT. Never
+                // replace unknown or truncated content when selection isn't available.
+                if (start < 0 || end > existing.length || (node.text == null && end != 0)) return false
+                val result = existing.replaceRange(start, end, text)
+                val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, result)
+                })
+                if (ok && end < existing.length) node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start + text.length)
+                    putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, start + text.length)
+                })
+                ok
             }
-            // Editors without an IME can still implement ACTION_SET_TEXT. Never
-            // replace unknown or truncated content when selection isn't available.
-            if (start < 0 || end > existing.length || (node.text == null && end != 0)) return false
-            val result = existing.replaceRange(start, end, text)
-            val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
-                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, result)
-            })
-            if (ok && end < existing.length) node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, Bundle().apply {
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, start + text.length)
-                putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, start + text.length)
-            })
-            return ok
+            if (committed && params.optBoolean("submit", false)) {
+                submitEditor(node, connection, info)
+            }
+            return committed
         }
         val chord = params.getString("key")
         if (chord == "ctrl+a") {
@@ -87,6 +108,9 @@ internal object SkydiveEditor {
                 putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
                 putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, existing.length)
             })
+        }
+        if (chord.equals("enter", ignoreCase = true) || chord.equals("return", ignoreCase = true)) {
+            return submitEditor(node, connection, info)
         }
         if (connection == null || info == null) return false
         if (chord.equals("tab", ignoreCase = true)) {
@@ -104,14 +128,6 @@ internal object SkydiveEditor {
             "down" -> KeyEvent.KEYCODE_DPAD_DOWN
             "home" -> KeyEvent.KEYCODE_MOVE_HOME
             "end" -> KeyEvent.KEYCODE_MOVE_END
-            "enter", "return" -> {
-                val action = info.imeOptions and EditorInfo.IME_MASK_ACTION
-                if (action in EditorInfo.IME_ACTION_GO..EditorInfo.IME_ACTION_PREVIOUS) {
-                    connection.performEditorAction(action)
-                    return true
-                }
-                KeyEvent.KEYCODE_ENTER
-            }
             else -> {
                 if (!chord.matches(Regex("[a-zA-Z0-9]"))) return false
                 connection.commitText(chord, 1, null)
@@ -124,5 +140,28 @@ internal object SkydiveEditor {
         for (action in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP))
             connection.sendKeyEvent(KeyEvent(now, now, action, code, 0, meta))
         return true
+    }
+
+    private fun submitEditor(
+        node: AccessibilityNodeInfo?,
+        connection: android.accessibilityservice.InputMethod.AccessibilityInputConnection?,
+        info: EditorInfo?
+    ): Boolean {
+        if (connection != null && info != null) {
+            val action = info.imeOptions and EditorInfo.IME_MASK_ACTION
+            if (action in EditorInfo.IME_ACTION_GO..EditorInfo.IME_ACTION_PREVIOUS) {
+                connection.performEditorAction(action)
+                return true
+            }
+            val now = android.os.SystemClock.uptimeMillis()
+            for (ev in listOf(KeyEvent.ACTION_DOWN, KeyEvent.ACTION_UP)) {
+                connection.sendKeyEvent(KeyEvent(now, now, ev, KeyEvent.KEYCODE_ENTER, 0, 0))
+            }
+            return true
+        }
+        if (node != null) {
+            return node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return false
     }
 }
