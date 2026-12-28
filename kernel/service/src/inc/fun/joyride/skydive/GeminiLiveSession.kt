@@ -59,7 +59,7 @@ internal class GeminiLiveSession(
     @Volatile private var ready = false
     @Volatile private var recording = false
 
-    private var audioRecord: AudioRecord? = null
+    @Volatile private var audioRecord: AudioRecord? = null
     private var audioTrack: AudioTrack? = null
     private var audioJob: Job? = null
     private var frameJob: Job? = null
@@ -163,8 +163,22 @@ internal class GeminiLiveSession(
         val json = runCatching { JSONObject(raw) }.getOrNull() ?: return
         if (json.has("setupComplete")) {
             ready = true
-            main.post { owner.connected(task.isEmpty()) }
             startLoops()
+            if (task.isNotEmpty()) {
+                val prompt = JSONObject().put(
+                    "clientContent", JSONObject()
+                        .put(
+                            "turns", JSONArray().put(
+                                JSONObject()
+                                    .put("role", "user")
+                                    .put("parts", JSONArray().put(JSONObject().put("text", task)))
+                            )
+                        )
+                        .put("turnComplete", true)
+                )
+                ws?.send(prompt.toString())
+            }
+            main.post { owner.connected(task.isEmpty()) }
             return
         }
         val serverContent = json.optJSONObject("serverContent")
@@ -259,7 +273,15 @@ internal class GeminiLiveSession(
         } catch (_: SecurityException) {
             return
         }
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            Log.w("RS7ride", "Gemini AudioRecord failed to initialize (state=${record.state})")
+            runCatching { record.release() }
+            return
+        }
         audioRecord = record
+        if (recording && record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+            runCatching { record.startRecording() }
+        }
         val outBuf = AudioTrack.getMinBufferSize(
             24000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(4800)

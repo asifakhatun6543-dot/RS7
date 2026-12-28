@@ -12,6 +12,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import android.util.Log
+import inc.`fun`.joyride.MainActivity
 import inc.`fun`.joyride.VoiceStyle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -103,8 +104,17 @@ internal class OpenRouterSession(
     }
 
     private fun initRecognizer() {
-        if (!SpeechRecognizer.isRecognitionAvailable(owner)) return
-        val sr = SpeechRecognizer.createSpeechRecognizer(owner)
+        val sr = when {
+            SpeechRecognizer.isOnDeviceRecognitionAvailable(owner) ->
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(owner)
+            SpeechRecognizer.isRecognitionAvailable(owner) ->
+                SpeechRecognizer.createSpeechRecognizer(owner)
+            else -> {
+                Log.w("RS7ride", "SpeechRecognizer unavailable on this device")
+                MainActivity.update("Speech recognition unavailable")
+                return
+            }
+        }
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
@@ -112,6 +122,11 @@ internal class OpenRouterSession(
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
             override fun onError(error: Int) {
+                Log.w("RS7ride", "SpeechRecognizer error: $error")
+                if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+                    error == SpeechRecognizer.ERROR_CLIENT) {
+                    runCatching { sr.cancel() }
+                }
                 if (!closed && recording && !speaking) {
                     main.postDelayed({ startListening() }, 600)
                 }
@@ -139,6 +154,7 @@ internal class OpenRouterSession(
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
         }
         runCatching { sr.startListening(intent) }
+            .onFailure { Log.w("RS7ride", "startListening failed", it) }
     }
 
     private suspend fun runLoop() {
@@ -187,7 +203,7 @@ internal class OpenRouterSession(
                 continue
             }
 
-            val summaryText = assistantMsg.optString("content", "")
+            val summaryText = if (assistantMsg.isNull("content")) "" else assistantMsg.optString("content", "")
             if (summaryText.isNotBlank()) {
                 history.add(JSONObject().put("role", "user").put("content", spokenPrompt ?: task))
                 history.add(JSONObject().put("role", "assistant").put("content", summaryText))
@@ -255,6 +271,13 @@ internal class OpenRouterSession(
                     Log.w("RS7ride", "API HTTP ${resp.code}: $err")
                     if (resp.code == 401 || resp.code == 403) {
                         main.post { owner.end("API key rejected (${resp.code})") }
+                    } else {
+                        val apiMsg = runCatching {
+                            JSONObject(err).optJSONObject("error")?.optString("message").orEmpty()
+                        }.getOrDefault("")
+                        val notice = if (apiMsg.isNotBlank()) "API ${resp.code}: $apiMsg" else "API error (${resp.code})"
+                        main.post { MainActivity.update(notice) }
+                        if (task.isEmpty()) speak("Sorry, API error ${resp.code}")
                     }
                     return null
                 }
@@ -263,6 +286,7 @@ internal class OpenRouterSession(
             }
         } catch (e: Exception) {
             Log.w("RS7ride", "API request failed: ${e.message}")
+            main.post { MainActivity.update("Network error: ${e.message ?: "request failed"}") }
             null
         }
     }
@@ -305,12 +329,16 @@ internal class OpenRouterSession(
                     return@post
                 }
                 owner.observe()
+                val epoch = owner.generation
+                if (epoch >= 0) {
+                    owner.frame(epoch, SystemClock.elapsedRealtime(), capturer.width, capturer.height)
+                }
                 val method = when (name) {
                     "tap" -> "click"
                     "swipe" -> "drag"
                     else -> name
                 }
-                val params = JSONObject(args.toString()).put("input_window", owner.generation)
+                val params = JSONObject(args.toString()).put("input_window", epoch)
                 owner.dispatch(method, params) { ok ->
                     if (cont.isActive) cont.resume(ok)
                 }
@@ -328,9 +356,19 @@ internal class OpenRouterSession(
     override fun setRecording(enabled: Boolean, applied: () -> Unit) {
         recording = enabled
         main.post {
-            if (enabled) startListening() else runCatching { recognizer?.stopListening() }
+            if (enabled) {
+                if (recognizer == null) initRecognizer()
+                if (recognizer != null) {
+                    startListening()
+                    applied()
+                } else {
+                    MainActivity.update("Speech recognition unavailable")
+                }
+            } else {
+                runCatching { recognizer?.stopListening() }
+                applied()
+            }
         }
-        applied()
     }
 
     override fun resize(next: Pair<Int, Int>) {
